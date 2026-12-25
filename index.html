@@ -3123,7 +3123,8 @@ function detailHtml(m,videoCh){
     '<div id="charsec" class="charsec"></div>'+
     adFrame(ADS.detailChapters)+
     '<h3>Chapters</h3>'+
-    '<div id="detailchapters"><p class="sub ldg" style="margin:0">Looking for a chapter list…</p></div>'+
+    '<div id="detailchapters"><p class="sub ldg" style="margin:0">Looking for a chapter list… '+
+      '<span style="opacity:.7">(the reader can take up to a minute to wake up)</span></p></div>'+
     buyRow(m)+adSlot();
 }
 
@@ -3594,11 +3595,7 @@ function altParams(alts){
 
 function findChapters(title, alts){
   if(findCache[title]) return findCache[title];
-  // A live scrape takes up to ~40s; past 90s the server has died or hung,
-  // and waiting longer only leaves "Looking for a chapter list…" forever.
-  var promise=fetchTimeout(READER_BASE+"/api/find?title="+encodeURIComponent(title)+altParams(alts), null, 90000)
-    .then(function(r){ return r.json().then(function(d){ return {ok:r.ok, status:r.status, d:d}; }); })
-    .catch(function(){ return {ok:false, status:0, d:null}; });
+  var promise=findChaptersAttempt(title, alts, 0);
   findCache[title]=promise;
   promise.then(function(res){
     if(!res.ok){ delete findCache[title]; return; }
@@ -3608,6 +3605,25 @@ function findChapters(title, alts){
     if(chapters.length) scrapeChapter(chapters[chapters.length-1].url);
   });
   return promise;
+}
+
+/* One /api/find call, with retries through a cold start. A live scrape takes
+   up to ~40s; past 90s the server has died or hung. The backend sleeps when
+   idle (free hosting) and, while it's waking, a request can come back as a
+   gateway error or a dropped connection in a second or two — not a real
+   "not found". So anything that isn't a clean answer or a 404 (genuinely on
+   no site) is treated as "still waking up": wait a few seconds and try again,
+   a handful of times, instead of giving up after one shot. */
+function findChaptersAttempt(title, alts, tries){
+  return fetchTimeout(READER_BASE+"/api/find?title="+encodeURIComponent(title)+altParams(alts), null, 90000)
+    .then(function(r){ return r.json().then(function(d){ return {ok:r.ok, status:r.status, d:d}; },
+                                            function(){ return {ok:r.ok, status:r.status, d:null}; }); })
+    .catch(function(){ return {ok:false, status:0, d:null}; })
+    .then(function(res){
+      if(res.ok || res.status===404 || tries>=4) return res;
+      return new Promise(function(resolve){ setTimeout(resolve, 6000); })
+        .then(function(){ return findChaptersAttempt(title, alts, tries+1); });
+    });
 }
 
 function scrapeChapter(url){
@@ -3691,11 +3707,12 @@ function renderDetailChapters(m, res){
     box.innerHTML='<div class="note"><p><strong>No chapter list yet</strong>'+
       (res.status===404
         ? "Couldn't find this title on any of the sites this app reads from."
-        : "Couldn't load the chapter list right now.")+'</p>'+
+        : "The reader didn't wake up in time. Give it a few seconds and tap Try again.")+'</p>'+
       (res.status===404 ? "" : '<button class="more" id="chretry">Try again</button>')+'</div>';
     var retry=document.getElementById("chretry");
     if(retry) retry.onclick=function(){
-      box.innerHTML='<p class="sub ldg" style="margin:0">Looking for a chapter list…</p>';
+      box.innerHTML='<p class="sub ldg" style="margin:0">Looking for a chapter list… '+
+        '<span style="opacity:.7">(waking the reader up)</span></p>';
       findChapters(m.title, m.alts).then(function(again){
         if(again.ok) reconcileChapterCount(again.d.chapters, again.d.domain);
         renderDetailChapters(m, again);
