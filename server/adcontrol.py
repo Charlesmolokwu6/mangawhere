@@ -16,6 +16,7 @@ Set these in the service's environment:
     TELEGRAM_WEBHOOK_SECRET  any random string, also given to setWebhook
 Then point Telegram at <backend>/api/telegram (see README).
 """
+import asyncio
 import json
 import os
 import time
@@ -23,13 +24,14 @@ from typing import Optional
 
 import httpx
 
-from server import db
+from server import db, downloader
 
 FOREVER = -1
 _DAY = 86400
 _DURATIONS = {"24h": _DAY, "7d": 7 * _DAY, "30d": 30 * _DAY, "forever": FOREVER}
 _DURLABEL = {"24h": "24 hours", "7d": "1 week", "30d": "1 month", "forever": "indefinitely"}
 _STATE_KEY = "ad_state"
+_DLJOB_KEY = "dljob:%s"   # the admin's last resolved download, keyed by their id
 
 _client: Optional[httpx.AsyncClient] = None
 
@@ -91,6 +93,7 @@ def _main_menu() -> dict:
         [{"text": "🟢 Turn everything ON", "callback_data": "on"}],
         [{"text": "📊 Ad status", "callback_data": "status"}],
         [{"text": "📈 Users & growth", "callback_data": "growth"}],
+        [{"text": "📥 Download a manga", "callback_data": "dlhelp"}],
     ]}
 
 
@@ -205,6 +208,86 @@ async def _tg(method: str, payload: dict) -> None:
         print("[adcontrol] telegram %s failed: %s" % (method, e))
 
 
+async def _tg_document(chat_id, filename: str, data: bytes, caption: str = "") -> None:
+    """Upload a file to the chat. Separate from _tg because it's multipart, not
+    JSON, and a chapter PDF can take longer than the shared client's timeout."""
+    token = _token()
+    if not token:
+        return
+    try:
+        form = {"chat_id": str(chat_id)}
+        if caption:
+            form["caption"] = caption[:1000]
+        await _get_client().post(
+            "https://api.telegram.org/bot%s/sendDocument" % token,
+            data=form, files={"document": (filename, data, "application/pdf")},
+            timeout=180.0)
+    except Exception as e:
+        print("[adcontrol] telegram sendDocument failed: %s" % e)
+
+
+# ---- the owner's personal manga downloader (server/downloader.py) -----------
+
+def _save_dljob(chat_id, job: dict) -> None:
+    try:
+        db.set_setting(_DLJOB_KEY % chat_id, json.dumps(job))
+    except Exception as e:
+        print("[adcontrol] saving download job failed: %s" % e)
+
+
+def _load_dljob(chat_id) -> Optional[dict]:
+    try:
+        raw = db.get_setting(_DLJOB_KEY % chat_id)
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+
+
+async def _handle_download_query(chat_id, query: str) -> None:
+    """Resolve a pasted title/link, then offer how-many-chapters buttons."""
+    await _tg("sendMessage", {"chat_id": chat_id, "text": "🔎 Looking that up…"})
+    try:
+        job = await downloader.resolve(query)
+    except Exception as e:
+        print("[adcontrol] resolve failed: %s" % e)
+        job = None
+    if not job or not job.get("chapters"):
+        await _tg("sendMessage", {"chat_id": chat_id, "text":
+            "Couldn't find that. Paste a manga title, a reading-site link, or a "
+            "MangaWhere link and I'll try again."})
+        return
+    _save_dljob(chat_id, job)
+    chapters = job["chapters"]
+    latest = chapters[-1].get("number")
+    latest = ("%g" % latest) if isinstance(latest, (int, float)) else str(latest)
+    await _tg("sendMessage", {"chat_id": chat_id, "text":
+        "📚 %s\nFound %d chapters (latest: %s) on %s.\n\nHow many do you want as PDFs?"
+        % (job.get("title", "Manga"), len(chapters), latest, job.get("domain", "?")),
+        "reply_markup": downloader.selection_keyboard(len(chapters))})
+
+
+def _start_download(chat_id, owner_id, data: str) -> None:
+    """Kick off a download in the background so the webhook returns at once."""
+    job = _load_dljob(owner_id)
+    if not job:
+        return
+    parts = data.split(":")
+    kind = parts[1] if len(parts) > 1 else "latest"
+    n = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+
+    async def send_message(text):
+        await _tg("sendMessage", {"chat_id": chat_id, "text": text})
+
+    async def send_document(filename, body, caption):
+        await _tg_document(chat_id, filename, body, caption)
+
+    asyncio.ensure_future(downloader.run_job(job, kind, n, send_message, send_document))
+
+
+_MENU_HINT = ("MangaWhere control — choose below, or paste a manga title or link "
+              "to download it as PDFs.")
+
+
 async def handle_update(update: dict) -> None:
     cb = update.get("callback_query")
     msg = update.get("message") or update.get("edited_message")
@@ -217,14 +300,24 @@ async def handle_update(update: dict) -> None:
         return
 
     if msg and not cb:
-        text = (msg.get("text") or "").strip().lower()
-        if text in ("/stats", "stats", "/growth", "/users"):
+        raw = (msg.get("text") or "").strip()
+        low = raw.lower()
+        if low in ("/stats", "stats", "/growth", "/users"):
             await _tg("sendMessage", {"chat_id": frm["id"],
                                       "text": _growth_text(growth_stats()),
                                       "reply_markup": _main_menu()})
             return
+        if low in ("/menu", "/start", "/ads", "/help", "menu", "help", "/"):
+            await _tg("sendMessage", {"chat_id": frm["id"],
+                                      "text": _MENU_HINT,
+                                      "reply_markup": _main_menu()})
+            return
+        # Any other text is a manga to download: a title, or a link.
+        if raw:
+            await _handle_download_query(frm["id"], raw)
+            return
         await _tg("sendMessage", {"chat_id": frm["id"],
-                                  "text": "MangaWhere control — choose:",
+                                  "text": _MENU_HINT,
                                   "reply_markup": _main_menu()})
         return
 
@@ -264,4 +357,15 @@ async def handle_update(update: dict) -> None:
                     await edit("🔴 %s ads OFF %s.\n\n%s" % (
                         "All" if scope == "all" else "Reader", _DURLABEL[dur], _status_text(state)),
                         _main_menu())
+        elif data == "dlhelp":
+            await edit("📥 Paste a manga title, a reading-site link, or a MangaWhere "
+                       "link here. I'll tell you how many chapters there are and let "
+                       "you pick how many to download as PDFs.", _main_menu())
+        elif data.startswith("dl:"):
+            if _load_dljob(frm.get("id")):
+                await edit("⬇️ Starting download… I'll send the PDFs here.", _main_menu())
+                _start_download(chat, frm.get("id"), data)
+            else:
+                await edit("That list expired — paste the manga title or link again.",
+                           _main_menu())
         await _tg("answerCallbackQuery", {"callback_query_id": cb["id"]})
