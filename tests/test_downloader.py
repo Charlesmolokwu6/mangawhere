@@ -151,6 +151,37 @@ class RunJobTests(unittest.TestCase):
         self.assertIn("sent 1 of 2", msgs[-1])
 
 
+class KeepAwakeTests(unittest.TestCase):
+    def test_no_op_off_render(self):
+        # Without RENDER_EXTERNAL_URL (local / tests) it must return at once and
+        # make no HTTP call.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RENDER_EXTERNAL_URL", None)
+            with patch.object(downloader.httpx, "AsyncClient") as client:
+                asyncio.run(downloader._keep_awake(asyncio.Event()))
+                client.assert_not_called()
+
+    def test_pings_its_own_url_until_stopped(self):
+        get = AsyncMock()
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value.get = get
+
+        async def scenario():
+            stop = asyncio.Event()
+            with patch.dict(os.environ,
+                            {"RENDER_EXTERNAL_URL": "https://x.onrender.com"}),\
+                 patch.object(downloader, "_KEEPALIVE_EVERY", 0.01),\
+                 patch.object(downloader.httpx, "AsyncClient", return_value=fake_client):
+                task = asyncio.ensure_future(downloader._keep_awake(stop))
+                await asyncio.sleep(0.05)      # let it ping a few times
+                stop.set()
+                await task
+
+        asyncio.run(scenario())
+        self.assertGreaterEqual(get.await_count, 1)
+        self.assertTrue(get.await_args.args[0].endswith("/api/config"))
+
+
 class BotRoutingTests(unittest.TestCase):
     def setUp(self):
         from server import db

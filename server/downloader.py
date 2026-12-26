@@ -12,7 +12,9 @@ Telegram. It resolves and builds, and the caller passes in two async callbacks,
 `send_message(text)` and `send_document(filename, data, caption)`, so the bot
 owns every network call to Telegram and this stays easy to test.
 """
+import asyncio
 import io
+import os
 import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -234,6 +236,35 @@ async def build_chapter_pdf(chapter: Dict[str, Any]) -> Optional[Tuple[str, byte
     return "Ch %s.pdf" % _chapter_number(chapter), buf.getvalue()
 
 
+# ---- keeping the server awake for the length of a job -----------------------
+
+# A download runs in the background after the webhook has already returned, so
+# it generates no inbound web traffic of its own. On Render's free plan the
+# service sleeps after ~15 minutes without an inbound request, which would kill
+# the job mid-run. While a job is working we therefore ping our own public URL
+# every few minutes, which counts as inbound traffic and resets that idle timer.
+# A no-op off Render (RENDER_EXTERNAL_URL is unset locally and under tests).
+_KEEPALIVE_EVERY = 240.0   # seconds; comfortably inside the ~15-minute idle window
+
+
+async def _keep_awake(stop: "asyncio.Event") -> None:
+    base = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not base:
+        return
+    url = base + "/api/config"
+    async with httpx.AsyncClient() as client:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=_KEEPALIVE_EVERY)
+                return   # stop was set — job finished
+            except asyncio.TimeoutError:
+                pass     # time to ping again
+            try:
+                await client.get(url, timeout=20.0)
+            except Exception as exc:
+                print(f"[downloader] keep-awake ping failed: {exc}")
+
+
 # ---- the job: build each chosen chapter and hand it to the caller -----------
 
 SendMessage = Callable[[str], Awaitable[None]]
@@ -253,21 +284,30 @@ async def run_job(job: Dict[str, Any], kind: str, n: int,
         "Downloading %d chapter%s of \u201c%s\u201d. I'll send each one as a PDF "
         "— give it a moment." % (total, "" if total == 1 else "s", title))
 
+    # Keep the (free-plan) server awake until the job is done, so it isn't put
+    # to sleep mid-run and the download killed.
+    stop = asyncio.Event()
+    keeper = asyncio.ensure_future(_keep_awake(stop))
+
     sent = 0
-    for chapter in chosen:
-        number = _chapter_number(chapter)
-        try:
-            built = await build_chapter_pdf(chapter)
-        except Exception as exc:
-            print(f"[downloader] chapter {number} failed: {exc}")
-            built = None
-        if not built:
-            await send_message("Chapter %s — couldn't get the pages, skipped." % number)
-            continue
-        fname, data = built
-        await send_document("%s - %s" % (safe, fname), data,
-                            "%s — Chapter %s" % (title, number))
-        sent += 1
+    try:
+        for chapter in chosen:
+            number = _chapter_number(chapter)
+            try:
+                built = await build_chapter_pdf(chapter)
+            except Exception as exc:
+                print(f"[downloader] chapter {number} failed: {exc}")
+                built = None
+            if not built:
+                await send_message("Chapter %s — couldn't get the pages, skipped." % number)
+                continue
+            fname, data = built
+            await send_document("%s - %s" % (safe, fname), data,
+                                "%s — Chapter %s" % (title, number))
+            sent += 1
+    finally:
+        stop.set()
+        keeper.cancel()
 
     await send_message("Done — sent %d of %d chapter%s of \u201c%s\u201d."
                        % (sent, total, "" if total == 1 else "s", title))
