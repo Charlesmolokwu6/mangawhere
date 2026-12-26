@@ -3700,6 +3700,36 @@ function chapterSubtitle(c){
    found on the winning scanlation site, each one tappable straight into
    the reader. Shares the same findChapters() promise as the "Read"
    button and the prefetch, so this never re-fetches on its own. */
+/* Namesake guard. A short, common title ("Asura", "Hero", "Revenge") exists as
+   several unrelated series, and /api/find can only match by name — so it may
+   pick a namesake: same title, different story (they can even have a similar
+   chapter count, so there's no reliable way to tell them apart automatically).
+   Rather than silently serve the wrong one, the detail page names the source
+   it's reading from and lets the owner mark it as the wrong series. The
+   rejection is remembered per title, and the next matching source (if any) is
+   shown instead; when every source has been rejected, we say so plainly rather
+   than fall back to a wrong one. */
+function srcKey(m){ return "wrongsrc:"+(((m&&m.title)||"").toLowerCase().trim()); }
+function rejectedSources(m){
+  try{ return JSON.parse(localStorage.getItem(srcKey(m))||"[]"); }catch(e){ return []; }
+}
+function rejectSource(m, domain){
+  var r=rejectedSources(m);
+  if(r.indexOf(domain)<0) r.push(domain);
+  try{ localStorage.setItem(srcKey(m), JSON.stringify(r)); }catch(e){}
+}
+function clearRejectedSources(m){ try{ localStorage.removeItem(srcKey(m)); }catch(e){} }
+/* Winner + alternates, best-first, with rejected sources and empty ones
+   dropped. Empty array means every matching source was rejected. */
+function keptSources(res, m){
+  var rej=rejectedSources(m);
+  var all=[{domain:res.d.domain, series_url:res.d.series_url, chapters:res.d.chapters}]
+            .concat(res.d.alternates||[]);
+  return all.filter(function(s){
+    return s && rej.indexOf(s.domain)<0 && (s.chapters||[]).length;
+  });
+}
+
 function renderDetailChapters(m, res){
   var box=document.getElementById("detailchapters");
   if(!box) return;   // navigated away before this resolved
@@ -3720,22 +3750,48 @@ function renderDetailChapters(m, res){
     };
     return;
   }
-  var chapters=res.d.chapters||[];
-  if(!chapters.length){
-    box.innerHTML='<div class="note"><p><strong>No chapters yet</strong>'+
-      'Nothing has been scanned for this title yet.</p></div>';
+  var back=function(){ showDetail(m, null); };
+
+  var kept=keptSources(res, m);
+  if(!kept.length){
+    // No chapters anywhere, or the owner has rejected every matching source
+    // as the wrong series (a namesake). Say which, and offer to undo.
+    var rejected=rejectedSources(m).length>0;
+    box.innerHTML='<div class="note"><p><strong>'+
+      (rejected?'No other source for this title':'No chapters yet')+'</strong>'+
+      (rejected
+        ? 'You marked the matched source'+(rejectedSources(m).length===1?'':'s')+
+          ' as the wrong series. This title may only be on an official or paid '+
+          'platform (e.g. the original publisher).'
+        : 'Nothing has been scanned for this title yet.')+'</p>'+
+      (rejected?'<button class="more" id="chundo">Show matched sources anyway</button>':'')+
+      '</div>';
+    var undo=document.getElementById("chundo");
+    if(undo) undo.onclick=function(){
+      clearRejectedSources(m);
+      box.innerHTML='<p class="sub ldg" style="margin:0">Looking…</p>';
+      renderDetailChapters(m, res);
+    };
     return;
   }
-  var back=function(){ showDetail(m, null); };
+
+  var win=kept[0];
+  var chapters=win.chapters||[];
+  var alternates=kept.slice(1);
   var newestFirst=chapters.slice().reverse();
 
-  // How many chapters can actually be read here right now. A brand-new
-  // series' English source often lags the "latest chapter" trackers
-  // (WEBTOON / MangaUpdates) by a lot — the header can say "up to ch.34"
-  // while only a couple are posted to read — so state the readable count
-  // plainly, right above the list, so the two numbers can't be confused.
-  var availNote='<p class="sub" style="margin:0 0 8px">'+chapters.length+
-    ' chapter'+(chapters.length===1?'':'s')+' available to read here</p>';
+  // How many chapters can actually be read here right now, AND which site
+  // they come from — so a namesake match (same title, different story) is
+  // visible instead of silently served. A brand-new series' English source
+  // often lags the "latest chapter" trackers, so state the readable count
+  // plainly too, right above the list, so the two numbers can't be confused.
+  var srcHost=(win.domain||'?');
+  var availNote='<p class="sub" style="margin:0 0 4px">'+chapters.length+
+    ' chapter'+(chapters.length===1?'':'s')+' available to read here '+
+    '<span style="opacity:.7">· from '+esc(srcHost)+'</span></p>'+
+    '<p class="sub" style="margin:0 0 10px">'+
+    '<button id="wrongsrc" style="background:none;border:0;padding:0;cursor:pointer;'+
+    'font:inherit;color:#6aa9ff;text-decoration:underline">Not the right manga? Try another source</button></p>';
 
   // Every chapter, but scrollable within its own box rather than either
   // dumping all of a 200+ chapter series into the page's own scroll or
@@ -3749,12 +3805,18 @@ function renderDetailChapters(m, res){
         '<span class="go">Read →</span></button>';
     }).join("")+
   '</div>';
+  var ws=document.getElementById("wrongsrc");
+  if(ws) ws.onclick=function(){
+    rejectSource(m, win.domain);   // remember this namesake, show the next source
+    box.innerHTML='<p class="sub ldg" style="margin:0">Trying another source…</p>';
+    renderDetailChapters(m, res);
+  };
   Array.prototype.forEach.call(box.querySelectorAll(".chrow"), function(row){
     row.onclick=function(){
       var url=row.getAttribute("data-url");
       var idx=chapters.findIndex(function(c){ return c.url===url; });
       readerState={chapters:chapters, index:idx, back:back, manga:m,
-        domain:res.d.domain, alternates:res.d.alternates||[]};
+        domain:win.domain, alternates:alternates};
       readerView(url);
     };
   });
@@ -3783,13 +3845,14 @@ function wireReader(m){
           : "Couldn't load this right now — try again.";
         return;
       }
-      var chapters=res.d.chapters||[];
-      if(!chapters.length){
+      var kept=keptSources(res, m);
+      if(!kept.length){
         err.textContent="Couldn't load this right now — try again.";
         return;
       }
+      var win=kept[0], chapters=win.chapters||[];
       readerState={chapters:chapters, index:chapters.length-1, back:back, manga:m,
-        domain:res.d.domain, alternates:res.d.alternates||[]};
+        domain:win.domain, alternates:kept.slice(1)};
       readerView(chapters[chapters.length-1].url);
     });
   };
