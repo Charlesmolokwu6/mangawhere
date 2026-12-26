@@ -261,27 +261,44 @@ async def _handle_download_query(chat_id, query: str) -> None:
     latest = chapters[-1].get("number")
     latest = ("%g" % latest) if isinstance(latest, (int, float)) else str(latest)
     await _tg("sendMessage", {"chat_id": chat_id, "text":
-        "📚 %s\nFound %d chapters (latest: %s) on %s.\n\nHow many do you want as PDFs?"
+        "📚 %s\nFound %d chapters (latest: %s) on %s.\n\nType a range like "
+        "1-5 or 1 to 7 (or a single number for the first that many), or tap a "
+        "button below."
         % (job.get("title", "Manga"), len(chapters), latest, job.get("domain", "?")),
         "reply_markup": downloader.selection_keyboard(len(chapters))})
 
 
-def _start_download(chat_id, owner_id, data: str) -> None:
-    """Kick off a download in the background so the webhook returns at once."""
-    job = _load_dljob(owner_id)
-    if not job:
-        return
-    parts = data.split(":")
-    kind = parts[1] if len(parts) > 1 else "latest"
-    n = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-
+def _launch(chat_id, job: dict, kind: str, n: int = 0, lo: int = 0, hi: int = 0) -> None:
+    """Run a resolved download in the background so the webhook returns at once."""
     async def send_message(text):
         await _tg("sendMessage", {"chat_id": chat_id, "text": text})
 
     async def send_document(filename, body, caption):
         await _tg_document(chat_id, filename, body, caption)
 
-    asyncio.ensure_future(downloader.run_job(job, kind, n, send_message, send_document))
+    asyncio.ensure_future(
+        downloader.run_job(job, kind, n, send_message, send_document, lo, hi))
+
+
+def _start_download(chat_id, owner_id, data: str) -> None:
+    """Start a download chosen from the preset buttons (callback 'dl:kind:n')."""
+    job = _load_dljob(owner_id)
+    if not job:
+        return
+    parts = data.split(":")
+    kind = parts[1] if len(parts) > 1 else "latest"
+    n = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    _launch(chat_id, job, kind, n)
+
+
+def _start_range(chat_id, owner_id, lo: int, hi: int) -> Optional[dict]:
+    """Start a download of a typed chapter range. Returns the job (for its
+    title) or None when there's no resolved series to download from."""
+    job = _load_dljob(owner_id)
+    if not job:
+        return None
+    _launch(chat_id, job, "range", lo=lo, hi=hi)
+    return job
 
 
 _MENU_HINT = ("MangaWhere control — choose below, or paste a manga title or link "
@@ -312,6 +329,18 @@ async def handle_update(update: dict) -> None:
                                       "text": _MENU_HINT,
                                       "reply_markup": _main_menu()})
             return
+        # A typed amount for the series we just looked up — "1-5", "1 to 7",
+        # or a single "5" — downloads that range. Checked before treating the
+        # text as a new search, but only when a resolved series is waiting.
+        rng = downloader.parse_range(raw)
+        if rng and _load_dljob(frm["id"]):
+            lo, hi = rng
+            job = _start_range(frm["id"], frm["id"], lo, hi)
+            if job:
+                await _tg("sendMessage", {"chat_id": frm["id"], "text":
+                    "⬇️ Downloading chapters %d–%d of “%s”… PDFs coming."
+                    % (lo, hi, job.get("title", "this manga"))})
+                return
         # Any other text is a manga to download: a title, or a link.
         if raw:
             await _handle_download_query(frm["id"], raw)

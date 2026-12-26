@@ -148,6 +148,37 @@ def select_chapters(chapters: List[Dict[str, Any]], kind: str, n: int) -> List[D
     return ordered[-n:]
 
 
+def _chapter_num(c: Dict[str, Any]) -> Optional[float]:
+    n = c.get("number")
+    return float(n) if isinstance(n, (int, float)) else None
+
+
+def parse_range(text: str) -> Optional[Tuple[int, int]]:
+    """A typed amount: '1-5', '1 to 7', '3 – 7', or a single '5' (= 1 to 5).
+    Returns (lo, hi) with lo <= hi, or None when the text isn't a range."""
+    t = (text or "").strip().lower().replace("\u2013", "-").replace("\u2014", "-")
+    m = re.match(r"^(\d+)\s*(?:-|to|\.\.+|,)\s*(\d+)$", t)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        return (min(a, b), max(a, b))
+    m = re.match(r"^(\d+)$", t)
+    if m:
+        return (1, int(m.group(1)))
+    return None
+
+
+def select_range(chapters: List[Dict[str, Any]], lo: int, hi: int) -> List[Dict[str, Any]]:
+    """Chapters whose number falls in [lo, hi], oldest-first. If the series'
+    numbering doesn't line up (gaps, decimals, no numbers), fall back to the
+    lo-th..hi-th chapters by position so a range always returns something."""
+    ordered = sorted(chapters, key=lambda c: c.get("number") or 0)
+    by_number = [c for c in ordered
+                 if _chapter_num(c) is not None and lo <= _chapter_num(c) <= hi]
+    if by_number:
+        return by_number
+    return ordered[max(0, lo - 1):hi]
+
+
 def selection_keyboard(n_chapters: int) -> Dict[str, Any]:
     """Amount buttons, only offering counts the series actually has."""
     presets = [("Latest 1", "dl:latest:1"), ("Latest 5", "dl:latest:5"),
@@ -272,9 +303,14 @@ SendDocument = Callable[[str, bytes, str], Awaitable[None]]
 
 
 async def run_job(job: Dict[str, Any], kind: str, n: int,
-                  send_message: SendMessage, send_document: SendDocument) -> None:
+                  send_message: SendMessage, send_document: SendDocument,
+                  lo: int = 0, hi: int = 0) -> None:
     title = job.get("title") or "this manga"
-    chosen = select_chapters(job.get("chapters") or [], kind, n)
+    chapters = job.get("chapters") or []
+    if kind == "range":
+        chosen = select_range(chapters, lo, hi)
+    else:
+        chosen = select_chapters(chapters, kind, n)
     total = len(chosen)
     if not total:
         await send_message("Nothing to download.")
