@@ -48,6 +48,27 @@ class SelectionTests(unittest.TestCase):
     def setUp(self):
         self.chapters = [{"number": float(i), "url": "u%d" % i} for i in range(1, 21)]
 
+    def test_parse_range_reads_ranges_and_single_numbers(self):
+        self.assertEqual(downloader.parse_range("1-5"), (1, 5))
+        self.assertEqual(downloader.parse_range("1 to 7"), (1, 7))
+        self.assertEqual(downloader.parse_range(" 3 – 7 "), (3, 7))
+        self.assertEqual(downloader.parse_range("8 to 2"), (2, 8))   # normalised
+        self.assertEqual(downloader.parse_range("5"), (1, 5))        # single = first 5
+        self.assertIsNone(downloader.parse_range("Solo Leveling"))
+        self.assertIsNone(downloader.parse_range("one piece 5"))
+        self.assertIsNone(downloader.parse_range(""))
+
+    def test_select_range_by_chapter_number(self):
+        chs = [{"number": float(i), "url": "u%d" % i} for i in range(0, 11)]
+        got = downloader.select_range(chs, 1, 5)
+        self.assertEqual([c["number"] for c in got], [1.0, 2.0, 3.0, 4.0, 5.0])
+
+    def test_select_range_falls_back_to_position_when_numbers_dont_fit(self):
+        chs = [{"number": None, "url": "a"}, {"number": None, "url": "b"},
+               {"number": None, "url": "c"}]
+        got = downloader.select_range(chs, 1, 2)
+        self.assertEqual([c["url"] for c in got], ["a", "b"])
+
     def test_latest_takes_the_newest_n_in_reading_order(self):
         got = downloader.select_chapters(self.chapters, "latest", 3)
         self.assertEqual([c["number"] for c in got], [18.0, 19.0, 20.0])
@@ -224,6 +245,36 @@ class BotRoutingTests(unittest.TestCase):
                 rj.assert_awaited_once()
 
         asyncio.run(scenario())
+
+    def test_typing_a_range_downloads_that_range(self):
+        from server import adcontrol
+        job = {"title": "ASURA", "domain": "comizy",
+               "chapters": [{"number": float(i), "url": "u%d" % i} for i in range(0, 86)]}
+        adcontrol._save_dljob(42, job)
+
+        async def scenario():
+            with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_ADMIN_ID": "42"}), \
+                    patch.object(adcontrol, "_tg", AsyncMock()), \
+                    patch.object(adcontrol.downloader, "run_job", AsyncMock()) as rj:
+                await adcontrol.handle_update(
+                    {"message": {"from": {"id": 42}, "text": "1 to 5"}})
+                await asyncio.sleep(0)
+                rj.assert_awaited_once()
+                # run_job(job, kind, n, send_message, send_document, lo, hi)
+                args = rj.await_args.args
+                self.assertEqual(args[1], "range")
+                self.assertEqual((args[5], args[6]), (1, 5))
+
+        asyncio.run(scenario())
+
+    def test_a_range_with_no_resolved_series_is_treated_as_a_search(self):
+        from server import adcontrol
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_ADMIN_ID": "42"}), \
+                patch.object(adcontrol, "_tg", AsyncMock()), \
+                patch.object(adcontrol.downloader, "resolve", AsyncMock(return_value=None)) as resolve:
+            asyncio.run(adcontrol.handle_update(
+                {"message": {"from": {"id": 42}, "text": "1 to 5"}}))
+            resolve.assert_awaited_once()   # fell through to a normal search
 
     def test_a_non_admin_cannot_download(self):
         from server import adcontrol
