@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from scrapers import aliases_for, find_best_source, lookup_video, scrape_chapter, scrape_series
 from scrapers.core import NotAPublicSite
 from scrapers import reddit, ytpost
-from server import adcontrol, auth, banners, cache, captcha, comments, db, health, identify, media, oauth, password_reset, poller, push, storyteller, title_pages, turnstile, watch
+from server import adcontrol, auth, banners, cache, captcha, comments, db, health, identify, keepalive, media, oauth, password_reset, poller, push, storyteller, title_pages, turnstile, watch
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -30,8 +30,10 @@ async def lifespan(app: FastAPI):
     if not narration_only:
         poller.start()
         health.start(find_title, scrape_cached, image_loads)
+        keepalive.start()
     yield
     if not narration_only:
+        await keepalive.stop()
         await health.stop()
         poller.stop()
     if _proxy_client is not None:
